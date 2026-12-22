@@ -1,0 +1,3 @@
+services:
+  guard-status:
+    ports: ["9339:9339"]

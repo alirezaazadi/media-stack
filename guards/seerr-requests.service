@@ -1,0 +1,9 @@
+[Unit]
+Description=Export recent Seerr requests with titles for Homepage
+After=docker.service
+
+[Service]
+Type=oneshot
+Nice=10
+EnvironmentFile=/etc/default/media-stack
+ExecStart=/usr/local/sbin/seerr-requests

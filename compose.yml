@@ -1,0 +1,273 @@
+name: media
+
+x-health: &health
+  interval: 60s
+  timeout: 10s
+  retries: 3
+  start_period: 120s
+
+services:
+  gluetun:
+    image: qmcgaw/gluetun:v3
+    container_name: gluetun
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun:/dev/net/tun]
+    volumes:
+      - ./gluetun/auth/config.toml:/gluetun/auth/config.toml:ro
+      - ./gluetun/scripts:/gluetun/scripts:ro
+    ports:
+      - "8080:8080"
+      - "9696:9696"
+      - "8989:8989"
+      - "7878:7878"
+      - "6767:6767"
+      - "5055:5055"
+    environment:
+      - TZ=${TZ}
+      - VPN_SERVICE_PROVIDER=${VPN_SERVICE_PROVIDER}
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES}
+      - SERVER_COUNTRIES=${SERVER_COUNTRIES}
+      - FIREWALL_OUTBOUND_SUBNETS=${LAN_SUBNET}
+      - DNS_UPSTREAM_RESOLVER_TYPE=dot
+      - DNS_UPSTREAM_RESOLVERS=${DNS_UPSTREAM_RESOLVERS:-quad9}
+      - VPN_PORT_FORWARDING=${VPN_PORT_FORWARDING:-off}
+      - PORT_FORWARD_ONLY=${PORT_FORWARD_ONLY:-off}
+      - VPN_PORT_FORWARDING_UP_COMMAND=/bin/sh /gluetun/scripts/pf-up.sh {{PORT}} {{VPN_INTERFACE}}
+      - VPN_PORT_FORWARDING_DOWN_COMMAND=/bin/sh /gluetun/scripts/pf-down.sh
+    restart: unless-stopped
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:5.3.0_v2.1.2-ls487
+    container_name: qbittorrent
+    network_mode: "service:gluetun"
+    depends_on: [gluetun]
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+      - WEBUI_PORT=8080
+    volumes:
+      - ${CONFIG_DIR}/qbittorrent:/config
+      - ${MEDIA_DIR}:/media
+    healthcheck:
+      <<: *health
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8080"]
+    mem_limit: 2g
+    restart: unless-stopped
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:v3.5.2
+    container_name: flaresolverr
+    network_mode: "service:gluetun"
+    depends_on: [gluetun]
+    environment:
+      - LOG_LEVEL=info
+      - TZ=${TZ}
+    mem_limit: 1536m
+    restart: unless-stopped
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:3.0.2.5780-ls169
+    container_name: prowlarr
+    network_mode: "service:gluetun"
+    depends_on: [gluetun]
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_DIR}/prowlarr:/config
+    healthcheck:
+      <<: *health
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:9696/ping"]
+    restart: unless-stopped
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:4.0.20.3014-ls5
+    container_name: sonarr
+    network_mode: "service:gluetun"
+    depends_on: [gluetun]
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_DIR}/sonarr:/config
+      - ${MEDIA_DIR}:/media
+    healthcheck:
+      <<: *health
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8989/ping"]
+    restart: unless-stopped
+
+  radarr:
+    image: lscr.io/linuxserver/radarr:7.0.3.10918-ls328
+    container_name: radarr
+    network_mode: "service:gluetun"
+    depends_on: [gluetun]
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_DIR}/radarr:/config
+      - ${MEDIA_DIR}:/media
+    healthcheck:
+      <<: *health
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:7878/ping"]
+    restart: unless-stopped
+
+  bazarr:
+    image: lscr.io/linuxserver/bazarr:v1.6.2-ls373
+    container_name: bazarr
+    network_mode: "service:gluetun"
+    depends_on: [gluetun]
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_DIR}/bazarr:/config
+      - ${MEDIA_DIR}:/media
+    healthcheck:
+      <<: *health
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:6767/"]
+    restart: unless-stopped
+
+  swarm-guard:
+    image: python:3.13-alpine
+    container_name: swarm-guard
+    network_mode: "service:gluetun"
+    depends_on: [gluetun, qbittorrent, sonarr, radarr]
+    working_dir: /app
+    command: ["python", "-u", "swarm_guard.py"]
+    environment:
+      - TZ=${TZ}
+      - SONARR_API_KEY=${SONARR_API_KEY:-}
+      - RADARR_API_KEY=${RADARR_API_KEY:-}
+    volumes:
+      - ./swarm-guard:/app:ro
+      - ${CONFIG_DIR}/swarm-guard:/data
+    mem_limit: 256m
+    restart: unless-stopped
+
+  decluttarr:
+    image: ghcr.io/manimatter/decluttarr:v2.2.0
+    container_name: decluttarr
+    network_mode: "service:gluetun"
+    depends_on: [gluetun, qbittorrent, sonarr, radarr]
+    environment:
+      TZ: ${TZ}
+      PUID: ${PUID}
+      PGID: ${PGID}
+      LOG_LEVEL: INFO
+      TEST_RUN: "False"
+      TIMER: "10"
+      REMOVE_STALLED: |
+        max_strikes: 6
+      REMOVE_METADATA_MISSING: |
+        max_strikes: 6
+      REMOVE_SLOW: |
+        min_speed: 100
+        max_strikes: 6
+      REMOVE_FAILED_DOWNLOADS: "True"
+      REMOVE_FAILED_IMPORTS: |
+        message_patterns:
+          - "Not a Custom Format upgrade for existing*"
+          - "Not an upgrade for existing*"
+          - "*Found potentially dangerous file with extension*"
+          - "Invalid video file*"
+          - "No files found are eligible for import*"
+      REMOVE_MISSING_FILES: "True"
+      RADARR: |
+        - base_url: "http://localhost:7878"
+          api_key: "${RADARR_API_KEY:-}"
+      SONARR: |
+        - base_url: "http://localhost:8989"
+          api_key: "${SONARR_API_KEY:-}"
+      QBITTORRENT: |
+        - base_url: "http://localhost:8080"
+    restart: unless-stopped
+
+  seerr:
+    image: ghcr.io/seerr-team/seerr:v3.5.2
+    container_name: seerr
+    init: true
+    network_mode: "service:gluetun"
+    depends_on: [gluetun]
+    user: "${PUID}:${PGID}"
+    environment:
+      - LOG_LEVEL=info
+      - TZ=${TZ}
+      - PORT=5055
+    volumes:
+      - ${CONFIG_DIR}/seerr:/app/config
+    healthcheck:
+      <<: *health
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:5055/api/v1/settings/public || exit 1"]
+    restart: unless-stopped
+
+  jellyfin:
+    image: lscr.io/linuxserver/jellyfin:12.4ubu2604-ls60
+    container_name: jellyfin
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ${CONFIG_DIR}/jellyfin:/config
+      - ${MEDIA_DIR}:/media:ro
+    ports: ["8096:8096"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8096/health"]
+    restart: unless-stopped
+
+  homepage:
+    image: ghcr.io/gethomepage/homepage:v2.8.0
+    container_name: homepage
+    environment:
+      - TZ=${TZ}
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - HOMEPAGE_ALLOWED_HOSTS=${HOMEPAGE_ALLOWED_HOSTS}
+      - HOMEPAGE_VAR_HOST=${HOST_IP}
+      - HOMEPAGE_VAR_SONARR_KEY=${SONARR_API_KEY:-}
+      - HOMEPAGE_VAR_RADARR_KEY=${RADARR_API_KEY:-}
+      - HOMEPAGE_VAR_PROWLARR_KEY=${PROWLARR_API_KEY:-}
+      - HOMEPAGE_VAR_BAZARR_KEY=${BAZARR_API_KEY:-}
+      - HOMEPAGE_VAR_SEERR_KEY=${SEERR_API_KEY:-}
+      - HOMEPAGE_VAR_JELLYFIN_KEY=${JELLYFIN_API_KEY:-}
+      - HOMEPAGE_VAR_QBIT_USER=${QBIT_USERNAME}
+      - HOMEPAGE_VAR_QBIT_PASS=${QBIT_PASSWORD}
+    volumes:
+      - ${CONFIG_DIR}/homepage:/app/config
+    ports: ["3000:3000"]
+    depends_on: [socket-proxy]
+    networks: [default, docker-proxy]
+    restart: unless-stopped
+
+  socket-proxy:
+    image: lscr.io/linuxserver/socket-proxy:3.4.7-r0-ls106
+    container_name: socket-proxy
+    environment: [CONTAINERS=1, POST=0]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    tmpfs: [/run]
+    networks: [docker-proxy]
+    restart: unless-stopped
+
+  guard-status:
+    image: busybox:1.37
+    container_name: guard-status
+    command: ["httpd", "-f", "-p", "9339", "-h", "/srv"]
+    volumes:
+      - ${STATUS_DIR:-/var/lib/media-stack}:/srv:ro
+    restart: unless-stopped
+
+networks:
+  docker-proxy:
+    internal: true

@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+import time
+import urllib.request
+
+OUT = os.environ.get("STATUS_DIR", "/var/lib/media-stack")
+TRIPPED = os.path.join(OUT, "tripped")
+
+
+def run(*cmd, timeout=25):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip()
+    except subprocess.TimeoutExpired:
+        return 124, ""
+
+
+IP_SERVICES = ("https://api.ipify.org", "https://ipv4.icanhazip.com", "https://ifconfig.me/ip")
+IPV4 = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
+
+
+def home_ip():
+    for url in IP_SERVICES:
+        try:
+            ip = urllib.request.urlopen(url, timeout=8).read().decode().strip()
+        except Exception:
+            continue
+        if IPV4.fullmatch(ip):
+            return ip
+    return ""
+
+
+def qbit_ip():
+    for url in IP_SERVICES:
+        rc, out = run("docker", "exec", "qbittorrent", "curl", "-4", "-s", "--max-time", "8", url)
+        if rc == 0 and IPV4.fullmatch(out):
+            return out
+    return ""
+
+
+def qbit_json(url):
+    rc, out = run("docker", "exec", "qbittorrent", "curl", "-s", "--max-time", "12", url)
+    try:
+        return json.loads(out) if rc == 0 else {}
+    except ValueError:
+        return {}
+
+
+def tunnel_info():
+    rc, out = run("docker", "exec", "gluetun", "wget", "-qO-", "http://127.0.0.1:8000/v1/publicip/ip")
+    try:
+        return json.loads(out) if rc == 0 else {}
+    except ValueError:
+        return {}
+
+
+def write(name, text):
+    tmp = os.path.join(OUT, name + ".tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, os.path.join(OUT, name))
+
+
+def firewall():
+    rc, fw = run("docker", "exec", "gluetun", "iptables", "-S", "OUTPUT")
+    return rc == 0, rc == 0 and fw.splitlines()[:1] == ["-P OUTPUT DROP"]
+
+
+os.makedirs(OUT, exist_ok=True)
+running = run("docker", "inspect", "-f", "{{.State.Running}}", "qbittorrent")[1] == "true"
+vpn_running = run("docker", "inspect", "-f", "{{.State.Running}}", "gluetun")[1] == "true"
+fw_read, kill_switch = firewall() if vpn_running else (False, False)
+if fw_read and not kill_switch:
+    time.sleep(5)
+    fw_read, kill_switch = firewall()
+home = home_ip()
+vpn = tunnel_info() if vpn_running else {}
+vpn_ip = qbit_ip() if running else ""
+vpn_up = bool(vpn_ip or vpn.get("public_ip"))
+bound = qbit_json("http://localhost:8080/api/v2/app/preferences").get("current_network_interface", "") if running else ""
+
+leak = running and ((vpn_ip and home and vpn_ip == home) or (fw_read and not kill_switch))
+if leak:
+    run("docker", "stop", "qbittorrent", timeout=60)
+    write("tripped", time.strftime("%Y-%m-%d %H:%M") + f" home={home} seen={vpn_ip} kill_switch={kill_switch}\n")
+    running = False
+
+if os.path.exists(TRIPPED):
+    status = "LEAK found, qBittorrent stopped"
+elif not running:
+    status = "qBittorrent not running"
+elif not vpn_up:
+    status = "VPN down, traffic blocked"
+elif bound != "tun0":
+    status = "Protected (not bound to tun0)"
+else:
+    status = "Protected"
+
+protected = 0 if leak or os.path.exists(TRIPPED) else 1
+now = time.time()
+info = {
+    "status": status,
+    "protected": bool(protected),
+    "vpn_ip": vpn_ip or "-",
+    "location": ", ".join(x for x in (vpn.get("city"), vpn.get("country")) if x) or "-",
+    "provider": vpn.get("organization", "-"),
+    "home_ip": home or "-",
+    "kill_switch": "on" if kill_switch else ("OFF" if fw_read else "unknown, VPN restarting"),
+    "bound_to": bound or "any",
+    "checked": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+}
+write("vpn.json", json.dumps(info))
+labels = f'vpn_ip="{info["vpn_ip"]}",location="{info["location"]}",provider="{info["provider"]}"'
+write("metrics", "\n".join([
+    f"vpn_guard_protected {protected}",
+    f"vpn_guard_leak {int(bool(leak))}",
+    f"vpn_guard_tripped {int(os.path.exists(TRIPPED))}",
+    f"vpn_guard_vpn_up {int(vpn_up)}",
+    f"vpn_guard_kill_switch {int(kill_switch)}",
+    f"vpn_guard_bound_tun0 {int(bound == 'tun0')}",
+    f"vpn_guard_qbittorrent_running {int(running)}",
+    f"vpn_guard_info{{{labels}}} 1",
+    f"vpn_guard_last_check_timestamp_seconds {now:.0f}",
+    "",
+]))

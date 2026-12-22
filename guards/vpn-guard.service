@@ -1,0 +1,8 @@
+[Unit]
+Description=Check that qBittorrent only uses the VPN; stop it on a leak
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/media-stack
+ExecStart=/usr/local/sbin/vpn-guard

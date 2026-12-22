@@ -1,0 +1,20 @@
+---
+title: Media
+description: Watch, request and download
+theme: dark
+color: purple
+headerStyle: clean
+statusStyle: dot
+iconStyle: theme
+hideVersion: true
+target: _blank
+useEqualHeights: true
+layout:
+  Media:
+    icon: mdi-play-circle
+    style: row
+    columns: 2
+  Library:
+    icon: mdi-bookshelf
+    style: row
+    columns: 4

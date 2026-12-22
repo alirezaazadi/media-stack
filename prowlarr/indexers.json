@@ -1,0 +1,10 @@
+[
+  {"definition": "eztv", "priority": 15, "flaresolverr": true},
+  {"definition": "1337x", "priority": 20, "flaresolverr": true},
+  {"definition": "thepiratebay", "priority": 20, "flaresolverr": false},
+  {"definition": "yts", "priority": 20, "flaresolverr": false},
+  {"definition": "knaben", "priority": 25, "flaresolverr": false},
+  {"definition": "uindex", "priority": 25, "flaresolverr": true},
+  {"definition": "showrss", "priority": 25, "flaresolverr": false},
+  {"definition": "limetorrents", "priority": 30, "flaresolverr": false}
+]

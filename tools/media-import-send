@@ -1,0 +1,63 @@
+#!/bin/bash
+set -euo pipefail
+
+[ -f "$HOME/.config/media-import" ] && . "$HOME/.config/media-import"
+HOST=${MEDIA_IMPORT_HOST:-media-server}
+INBOX=${MEDIA_IMPORT_INBOX:-/srv/media/downloads/import}
+TARGET=${MEDIA_IMPORT_TARGET:-$INBOX}
+RUN=${MEDIA_IMPORT_RUN:-sudo /usr/local/sbin/media-import}
+OWNER=${MEDIA_IMPORT_OWNER:-1000:1000}
+
+if [ $# -lt 1 ] || [ ! -d "$1" ]; then
+  echo "usage: media-import FOLDER [--show \"Title\" | --movie \"Title (Year)\"] [--profile NAME] [--dry-run] [--delete-originals]" >&2
+  exit 2
+fi
+src=${1%/}
+shift
+name=$(basename "$src")
+
+delete=false dry=false args=()
+for arg in "$@"; do
+  case $arg in
+    --delete-originals) delete=true ;;
+    --dry-run) dry=true; args+=("$arg") ;;
+    *) args+=("$arg") ;;
+  esac
+done
+
+echo "Copying $name to $HOST (resumes if interrupted)..."
+ssh "$HOST" "mkdir -p $(printf %q "$INBOX")"
+rsync -a --partial --progress --exclude .DS_Store --exclude '._*' "$src" "$HOST:$INBOX/"
+ssh "$HOST" "chown $OWNER $(printf %q "$INBOX") && chown -R $OWNER $(printf %q "$INBOX/$name")"
+
+remote="$RUN $(printf %q "$TARGET/$name")"
+for arg in ${args[@]+"${args[@]}"}; do
+  remote+=" $(printf %q "$arg")"
+done
+ssh -t "$HOST" "$remote"
+
+if $delete && ! $dry; then
+  left=$(mktemp)
+  gone=$(mktemp)
+  trap 'rm -f "$left" "$gone"' EXIT
+  ssh "$HOST" "cd $(printf %q "$INBOX") && { find $(printf %q "$name") -type f 2>/dev/null || true; }" > "$left"
+  find "$src" -type f \( -iname '*.mkv' -o -iname '*.mp4' -o -iname '*.avi' -o -iname '*.m4v' -o -iname '*.mov' -o -iname '*.ts' -o -iname '*.wmv' \) \
+    ! -name '._*' ! -iname '*sample*' -print0 |
+    while IFS= read -r -d '' file; do
+      grep -Fxq "$name/${file#"$src"/}" "$left" || printf '%s\n' "$file"
+    done > "$gone"
+  count=$(wc -l < "$gone" | tr -d ' ')
+  if [ "$count" -gt 0 ]; then
+    while IFS= read -r file; do trash "$file" < /dev/null; done < "$gone"
+    echo "Moved $count imported original(s) to the Trash."
+  else
+    echo "Nothing was imported, so no originals were moved to the Trash."
+  fi
+  find "$src" -mindepth 1 -depth -type d -empty -delete
+  if [ -z "$(find "$src" -type f ! -name .DS_Store ! -name '._*' | head -1)" ]; then
+    trash "$src"
+    echo "The folder had nothing else left, so it went to the Trash too."
+  else
+    echo "Kept: $src still has files that were not imported."
+  fi
+fi

@@ -1,0 +1,136 @@
+---
+- Media:
+    - Jellyfin:
+        icon: jellyfin.png
+        href: http://{{HOMEPAGE_VAR_HOST}}:8096
+        description: Watch and stream. Files checked every 10 minutes
+        server: media
+        container: jellyfin
+        widgets:
+          - type: jellyfin
+            url: http://jellyfin:8096
+            key: "{{HOMEPAGE_VAR_JELLYFIN_KEY}}"
+            version: 2
+            enableBlocks: true
+            enableNowPlaying: true
+            enableUser: true
+            showEpisodeNumber: true
+            expandOneStreamToTwoRows: false
+            fields: ["movies", "series", "episodes"]
+          - type: customapi
+            url: http://guard-status:9339/media.json
+            refreshInterval: 60000
+            mappings:
+              - field: status
+                label: File check
+              - field: checked
+                label: Files
+                format: number
+              - field: scanned
+                label: Scanned
+                format: relativeDate
+                style: narrow
+    - Requests:
+        icon: jellyseerr.png
+        href: http://{{HOMEPAGE_VAR_HOST}}:5055
+        description: Find and request movies and shows
+        server: media
+        container: seerr
+        widgets:
+          - type: jellyseerr
+            url: http://gluetun:5055
+            key: "{{HOMEPAGE_VAR_SEERR_KEY}}"
+          - type: customapi
+            url: http://guard-status:9339/requests.json
+            refreshInterval: 60000
+            display: dynamic-list
+            mappings:
+              items: requests
+              name: title
+              label: state
+              limit: 8
+    - qBittorrent:
+        icon: qbittorrent.png
+        href: http://{{HOMEPAGE_VAR_HOST}}:8080
+        description: Downloads, only through the VPN
+        server: media
+        container: qbittorrent
+        widget:
+          type: qbittorrent
+          url: http://gluetun:8080
+          username: "{{HOMEPAGE_VAR_QBIT_USER}}"
+          password: "{{HOMEPAGE_VAR_QBIT_PASS}}"
+          enableLeechProgress: true
+          fields: ["download", "upload", "seed"]
+    - VPN (gluetun):
+        icon: gluetun.png
+        description: WireGuard with a kill switch. Leak check every minute
+        server: media
+        container: gluetun
+        widgets:
+          - type: gluetun
+            url: http://gluetun:8000
+            version: 2
+          - type: customapi
+            url: http://guard-status:9339/vpn.json
+            refreshInterval: 30000
+            mappings:
+              - field: status
+                label: Leak check
+              - field: kill_switch
+                label: Kill switch
+              - field: checked
+                label: Checked
+                format: relativeDate
+                style: narrow
+    - Import media:
+        icon: mdi-upload
+        href: http://{{HOMEPAGE_VAR_HOST}}:8098
+        description: Upload your own episodes or films and import them, renamed and with subtitles
+    - Remove media:
+        icon: mdi-delete-sweep
+        href: http://{{HOMEPAGE_VAR_HOST}}:8099
+        description: Delete a movie or show everywhere, its torrent and Seerr entry included
+- Library:
+    - Sonarr:
+        icon: sonarr.png
+        href: http://{{HOMEPAGE_VAR_HOST}}:8989
+        description: TV shows
+        server: media
+        container: sonarr
+        widget:
+          type: sonarr
+          url: http://gluetun:8989
+          key: "{{HOMEPAGE_VAR_SONARR_KEY}}"
+    - Radarr:
+        icon: radarr.png
+        href: http://{{HOMEPAGE_VAR_HOST}}:7878
+        description: Movies
+        server: media
+        container: radarr
+        widget:
+          type: radarr
+          url: http://gluetun:7878
+          key: "{{HOMEPAGE_VAR_RADARR_KEY}}"
+          fields: ["wanted", "queued", "movies"]
+    - Prowlarr:
+        icon: prowlarr.png
+        href: http://{{HOMEPAGE_VAR_HOST}}:9696
+        description: Indexers
+        server: media
+        container: prowlarr
+        widget:
+          type: prowlarr
+          url: http://gluetun:9696
+          key: "{{HOMEPAGE_VAR_PROWLARR_KEY}}"
+          fields: ["numberOfGrabs", "numberOfQueries", "numberOfFailQueries"]
+    - Bazarr:
+        icon: bazarr.png
+        href: http://{{HOMEPAGE_VAR_HOST}}:6767
+        description: Subtitles
+        server: media
+        container: bazarr
+        widget:
+          type: bazarr
+          url: http://gluetun:6767
+          key: "{{HOMEPAGE_VAR_BAZARR_KEY}}"

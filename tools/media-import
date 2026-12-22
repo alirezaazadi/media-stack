@@ -1,0 +1,1000 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import hashlib
+import hmac
+import http.server
+import itertools
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULTS = dict(re.findall(r"(?m)^([A-Z_]+)=(.*)$", open("/etc/default/media-stack").read())) if os.path.exists("/etc/default/media-stack") else {}
+CONFIG = os.environ.get("CONFIG_DIR") or DEFAULTS.get("CONFIG_DIR") or "/opt/media-stack/config"
+HOST_MEDIA = os.environ.get("MEDIA_DIR") or DEFAULTS.get("MEDIA_DIR") or "/srv/media"
+INBOX = f"{HOST_MEDIA}/downloads/import"
+VIDEO = (".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".wmv")
+EPISODE = re.compile(r"[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})")
+ID = re.compile(r"(tvdb|tmdb):\d+")
+MIN_FREE = 20 * 10**9
+CHUNK_MAX = 64 << 20
+SONARR = ("http://127.0.0.1:8989", "sonarr")
+RADARR = ("http://127.0.0.1:7878", "radarr")
+
+
+def setting(name, default=""):
+    return os.environ.get(name) or DEFAULTS.get(name) or default
+
+
+def api_key(app):
+    return re.search(r"<ApiKey>([^<]+)</ApiKey>", open(os.path.join(CONFIG, app, "config.xml")).read()).group(1)
+
+
+def call(base, key, path, method="GET", body=None, header="X-Api-Key", form=False, timeout=300):
+    data, headers = None, {header: key}
+    if body is not None:
+        if form:
+            data = urllib.parse.urlencode(body).encode()
+        else:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+    raw = urllib.request.urlopen(urllib.request.Request(base + path, data=data, method=method, headers=headers), timeout=timeout).read()
+    return json.loads(raw) if raw.strip() else None
+
+
+def arr(app, path):
+    base, name = app
+    return call(base, api_key(name), path, timeout=60)
+
+
+def bazarr_key():
+    cfg = open(os.path.join(CONFIG, "bazarr", "config", "config.yaml")).read()
+    return re.search(r"(?ms)^auth:.*?^\s+apikey:\s*'?([0-9a-f]{32})", cfg).group(1)
+
+
+def bazarr(path):
+    return call("http://127.0.0.1:6767", bazarr_key(), path, header="X-API-KEY", timeout=60)
+
+
+def jellyfin(path, method="GET", body=None):
+    token = f'MediaBrowser Token="{setting("JELLYFIN_API_KEY")}"'
+    return call(setting("JELLYFIN_URL", "http://127.0.0.1:8096"), token, path, method, body, header="Authorization", timeout=60)
+
+
+def scan_in_jellyfin(app_path):
+    if setting("JELLYFIN_API_KEY"):
+        try:
+            jellyfin("/Library/Media/Updated", "POST", {"Updates": [{"Path": app_path, "UpdateType": "Created"}]})
+        except (OSError, ValueError):
+            pass
+
+
+def in_app(host_path):
+    return "/media" + host_path[len(HOST_MEDIA):] if host_path.startswith(HOST_MEDIA) else host_path
+
+
+def ensure_folder(app_path):
+    if not app_path.startswith("/media/"):
+        return
+    host = HOST_MEDIA + app_path[len("/media"):]
+    if not os.path.isdir(host):
+        parent = os.stat(os.path.dirname(host))
+        os.makedirs(host)
+        os.chown(host, parent.st_uid, parent.st_gid)
+
+
+def videos(path):
+    if os.path.isfile(path):
+        return [path] if path.lower().endswith(VIDEO) else []
+    found = []
+    for root, _, files in os.walk(path):
+        for name in files:
+            if name.lower().endswith(VIDEO) and "sample" not in name.lower():
+                found.append(os.path.join(root, name))
+    return sorted(found)
+
+
+def wait_command(base, key, command, label):
+    for _ in range(720):
+        state = call(base, key, f"/api/v3/command/{command['id']}")
+        if state["status"] in ("completed", "failed", "aborted"):
+            if state["status"] != "completed":
+                sys.exit(f"{label} {state['status']}: {state.get('message', '')}")
+            return state
+        time.sleep(5)
+    sys.exit(f"{label} still running after an hour")
+
+
+def pick(results, name, kind, guessed):
+    if ID.fullmatch(name) and results:
+        return results[0]
+    wanted = name.lower()
+    exact = [r for r in results if r["title"].lower() == wanted or f"{r['title']} ({r.get('year')})".lower() == wanted]
+    if exact and not guessed:
+        return exact[0]
+    flag, tag, field = ("--show", "tvdb", "tvdbId") if kind == "show" else ("--movie", "tmdb", "tmdbId")
+    print(f"The files look like '{name}', but that could be more than one {kind}:" if guessed else f"No exact {kind} match for '{name}'. Closest:")
+    for r in results[:8]:
+        print(f"  {r['title']} ({r.get('year')})  {flag} {tag}:{r.get(field)}")
+    sys.exit(f"Run again with {flag} and the right one.")
+
+
+def import_show(path, name, profile_name, dry_run):
+    base, key = SONARR[0], api_key("sonarr")
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    files = videos(path)
+    if not files:
+        sys.exit("No video files found.")
+    guessed = not name
+    if guessed:
+        guess = call(base, key, "/api/v3/parse?" + urllib.parse.urlencode({"title": os.path.basename(files[0])}))
+        name = (guess.get("parsedEpisodeInfo") or {}).get("seriesTitle")
+        if not name:
+            sys.exit("Couldn't tell which show this is; pass --show \"Title\".")
+    library = call(base, key, "/api/v3/series")
+    series = next((s for s in library if s["title"].lower() == name.lower() or name == f"tvdb:{s.get('tvdbId')}"), None)
+    if not series:
+        match = pick(call(base, key, "/api/v3/series/lookup?" + urllib.parse.urlencode({"term": name})), name, "show", guessed)
+        series = next((s for s in library if s.get("tvdbId") == match.get("tvdbId")), None)
+        if not series:
+            profile = next(p["id"] for p in call(base, key, "/api/v3/qualityprofile") if p["name"] == profile_name)
+            root = call(base, key, "/api/v3/rootfolder")[0]["path"]
+            print(f"Adding {match['title']} ({match.get('year')}) to Sonarr, tracking only the files you import")
+            if dry_run:
+                print(f"{len(files)} video files would be imported.")
+                return
+            match.update(qualityProfileId=profile, rootFolderPath=root, seasonFolder=True, monitored=True,
+                         addOptions={"monitor": "none", "searchForMissingEpisodes": False, "searchForCutoffUnmetEpisodes": False})
+            series = call(base, key, "/api/v3/series", "POST", match)
+    print(f"Show: {series['title']} ({series.get('year')})")
+    ensure_folder(series["path"])
+    for _ in range(60):
+        episodes = call(base, key, f"/api/v3/episode?seriesId={series['id']}")
+        if episodes:
+            break
+        time.sleep(5)
+    by_number = {(e["seasonNumber"], e["episodeNumber"]): e for e in episodes}
+    offered = {i["path"]: i for i in call(base, key, "/api/v3/manualimport?" + urllib.parse.urlencode(
+        {"folder": in_app(folder), "seriesId": series["id"], "filterExistingFiles": "false"}))}
+    plan, skipped = [], []
+    for path in files:
+        item = offered.get(in_app(path), {})
+        ids = [e["id"] for e in item.get("episodes") or []]
+        if not ids:
+            m = EPISODE.search(os.path.basename(path))
+            ep = by_number.get((int(m.group(1)), int(m.group(2)))) if m else None
+            ids = [ep["id"]] if ep else []
+        if not ids:
+            skipped.append(os.path.basename(path))
+            continue
+        plan.append({"path": in_app(path), "seriesId": series["id"], "episodeIds": ids,
+                     "quality": item.get("quality") or call(base, key, "/api/v3/parse?" + urllib.parse.urlencode({"title": os.path.basename(path)}))["parsedEpisodeInfo"]["quality"],
+                     "languages": item.get("languages") or [{"id": 1, "name": "English"}],
+                     "releaseGroup": item.get("releaseGroup") or "", "indexerFlags": 0, "releaseType": "singleEpisode"})
+    print(f"{len(plan)} episodes to import" + (f", {len(skipped)} not recognised: {', '.join(skipped[:5])}" if skipped else ""))
+    if dry_run or not plan:
+        return
+    wait_command(base, key, call(base, key, "/api/v3/command", "POST", {"name": "ManualImport", "files": plan, "importMode": "move"}), "Import")
+    imported = [e["id"] for e in call(base, key, f"/api/v3/episode?seriesId={series['id']}") if e.get("hasFile")]
+    call(base, key, "/api/v3/episode/monitor", "PUT", {"episodeIds": imported, "monitored": True})
+    print(f"Imported and renamed: {series['title']} now has {len(imported)} episodes on disk")
+    scan_in_jellyfin(series["path"])
+    subtitles("series", series["id"])
+
+
+def import_movie(path, name, profile_name, dry_run):
+    base, key = RADARR[0], api_key("radarr")
+    files = sorted(videos(path), key=os.path.getsize, reverse=True)
+    if not files:
+        sys.exit("No video files found.")
+    if len(files) > 1 and os.path.getsize(files[1]) > 0.3 * os.path.getsize(files[0]):
+        listing = "".join(f"\n  {os.path.relpath(f, path)} ({os.path.getsize(f) / 1e9:.1f} GB)" for f in files)
+        sys.exit(f"This folder holds {len(files)} films, so it can't be imported as one:{listing}\n"
+                 "Import them one at a time: on the import page each film has its own card, or give media-import one file at a time.")
+    film = files[0]
+    folder = os.path.dirname(film)
+    guessed = not name
+    if guessed:
+        guess = call(base, key, "/api/v3/parse?" + urllib.parse.urlencode({"title": os.path.basename(film)}))
+        info = guess.get("parsedMovieInfo") or {}
+        name = f"{info.get('movieTitle')} ({info.get('year')})" if info.get("movieTitle") else None
+        if not name:
+            sys.exit("Couldn't tell which film this is; pass --movie \"Title (Year)\".")
+    match = pick(call(base, key, "/api/v3/movie/lookup?" + urllib.parse.urlencode({"term": name})), name, "film", guessed)
+    movie = next((m for m in call(base, key, "/api/v3/movie") if m.get("tmdbId") == match.get("tmdbId")), None)
+    if not movie:
+        print(f"Adding {match['title']} ({match.get('year')}) to Radarr")
+        if dry_run:
+            print(f"Would import {os.path.basename(film)}")
+            return
+        profile = next(p["id"] for p in call(base, key, "/api/v3/qualityprofile") if p["name"] == profile_name)
+        match.update(qualityProfileId=profile, rootFolderPath=call(base, key, "/api/v3/rootfolder")[0]["path"], monitored=True,
+                     addOptions={"searchForMovie": False})
+        movie = call(base, key, "/api/v3/movie", "POST", match)
+    ensure_folder(movie["path"])
+    item = next((i for i in call(base, key, "/api/v3/manualimport?" + urllib.parse.urlencode(
+        {"folder": in_app(folder), "movieId": movie["id"], "filterExistingFiles": "false"})) if i["path"] == in_app(film)), {})
+    print(f"Film: {movie['title']} ({movie.get('year')}) from {os.path.basename(film)}")
+    if dry_run:
+        return
+    file = {"path": in_app(film), "movieId": movie["id"], "quality": item.get("quality") or call(base, key, "/api/v3/parse?" + urllib.parse.urlencode({"title": os.path.basename(film)}))["parsedMovieInfo"]["quality"],
+            "languages": item.get("languages") or [{"id": 1, "name": "English"}], "releaseGroup": item.get("releaseGroup") or "", "indexerFlags": 0}
+    wait_command(base, key, call(base, key, "/api/v3/command", "POST", {"name": "ManualImport", "files": [file], "importMode": "move"}), "Import")
+    print("Imported and renamed.")
+    scan_in_jellyfin(movie["path"])
+    subtitles("movies", movie["id"])
+
+
+def subtitles(kind, item_id):
+    try:
+        key = bazarr_key()
+        base = "http://127.0.0.1:6767"
+        task = "update_series" if kind == "series" else "update_movies"
+        call(base, key, "/api/system/tasks", "POST", {"taskid": task}, header="X-API-KEY", form=True)
+        field = "seriesid" if kind == "series" else "radarrid"
+        for _ in range(60):
+            found = call(base, key, f"/api/{kind}?{field}[]={item_id}", header="X-API-KEY")
+            if found and found.get("data"):
+                break
+            time.sleep(5)
+        call(base, key, f"/api/{kind}", "PATCH", {field: item_id, "action": "search-missing"}, header="X-API-KEY", form=True)
+        print("Bazarr is searching for subtitles now.")
+    except Exception as e:
+        print(f"Bazarr subtitle search not started ({type(e).__name__}); it will run on its own schedule.")
+
+
+def tidy(folder):
+    for root, dirs, files in os.walk(folder, topdown=False):
+        for name in files:
+            if name in (".DS_Store", "Thumbs.db") or name.startswith("._"):
+                os.remove(os.path.join(root, name))
+        if not os.listdir(root):
+            os.rmdir(root)
+
+
+class Refused(Exception):
+    def __init__(self, code, message, **extra):
+        super().__init__(message)
+        self.code, self.extra = code, extra
+
+
+JOBS = {}
+JOB_IDS = itertools.count(1)
+JOB_QUEUE = queue.Queue()
+UPLOAD_LOCK = threading.Lock()
+FINISHED_LOCK = threading.Lock()
+
+
+def inside(path):
+    root = os.path.realpath(INBOX)
+    if not os.path.realpath(path).startswith(root + os.sep):
+        raise Refused(400, "That path is outside the import folder.")
+    return path
+
+
+def upload_path(rel):
+    parts = rel.split("/")
+    if len(parts) < 2 or any(p in ("", ".", "..") or p.startswith(".") or "\0" in p or "\\" in p for p in parts):
+        raise Refused(400, f"Not an allowed name: {rel}")
+    if not parts[-1].lower().endswith(VIDEO):
+        raise Refused(400, f"Only video files can be uploaded: {parts[-1]}")
+    return inside(os.path.join(INBOX, *parts))
+
+
+def item_path(key):
+    parts = (key or "").split("/")
+    if any(p in ("", ".", "..") or p.startswith(".") or "\0" in p or "\\" in p for p in parts):
+        raise Refused(400, "Not an allowed name.")
+    path = inside(os.path.join(INBOX, *parts))
+    if len(parts) == 1:
+        if not os.path.isdir(path) or os.path.islink(path):
+            raise Refused(404, "That folder is not in the import folder any more.")
+    elif not parts[-1].lower().endswith(VIDEO) or not (os.path.isfile(path) or os.path.isfile(path + ".part")):
+        raise Refused(404, "That file is not in the import folder any more.")
+    return path
+
+
+def ready(key):
+    path = item_path(key)
+    if os.path.isdir(path):
+        if any(f.endswith(".part") for _, _, fs in os.walk(path) for f in fs):
+            raise Refused(409, "The upload of this folder is not finished.")
+    elif not os.path.isfile(path):
+        raise Refused(409, "The upload of this file is not finished.")
+    return path
+
+
+def make_dirs(path):
+    owner = os.stat(INBOX)
+    missing = []
+    while not os.path.isdir(path):
+        missing.append(path)
+        path = os.path.dirname(path)
+    for d in reversed(missing):
+        os.mkdir(d)
+        os.chown(d, owner.st_uid, owner.st_gid)
+
+
+def upload_size(rel):
+    final = upload_path(rel)
+    if os.path.exists(final):
+        return {"size": os.path.getsize(final), "complete": True}
+    part = final + ".part"
+    return {"size": os.path.getsize(part) if os.path.exists(part) else 0, "complete": False}
+
+
+def receive(rel, offset, total, data):
+    final = upload_path(rel)
+    part = final + ".part"
+    length = len(data)
+    if not length:
+        raise Refused(400, "Empty piece.")
+    if offset + length > total:
+        raise Refused(400, "That piece goes past the end of the file.")
+    with UPLOAD_LOCK:
+        if os.path.exists(final):
+            raise Refused(409, "Already uploaded.", size=os.path.getsize(final))
+        current = os.path.getsize(part) if os.path.exists(part) else 0
+        if os.path.exists(part) and current != offset:
+            raise Refused(409, "Out of step.", size=current)
+        if not os.path.exists(part):
+            raise Refused(410, "This upload was deleted on the import page, or the page is out of date (reload it).")
+        if shutil.disk_usage(INBOX).free - length < MIN_FREE:
+            raise Refused(507, f"The media drive is nearly full: uploads stop at {MIN_FREE // 10**9} GB free.")
+        with open(part, "ab") as out:
+            out.write(data)
+        if offset + length == total:
+            os.rename(part, final)
+    return {"size": offset + length}
+
+
+def finished():
+    try:
+        with open(os.path.join(INBOX, ".finished.json")) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    cutoff = time.time() - 7 * 86400
+    return {k: v for k, v in data.items() if v > cutoff}
+
+
+def remember(paths):
+    if not paths:
+        return
+    with FINISHED_LOCK:
+        data = finished()
+        data.update(dict.fromkeys(paths, time.time()))
+        tmp = os.path.join(INBOX, ".finished.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, os.path.join(INBOX, ".finished.json"))
+
+
+def stored(final):
+    for p in (final, final + ".part"):
+        if os.path.exists(p):
+            return os.path.getsize(p)
+    return None
+
+
+def plan(files):
+    done = finished()
+    wanted = [(f["path"], upload_path(f["path"]), int(f["size"])) for f in files]
+    skip = [rel for rel, final, _ in wanted if rel in done and stored(final) is None]
+    send = [(final, size) for rel, final, size in wanted if rel not in skip]
+    need = sum(max(0, size - (stored(final) or 0)) for final, size in send)
+    room = shutil.disk_usage(INBOX).free - MIN_FREE
+    if need > room:
+        raise Refused(507, f"This needs {need / 1e9:.1f} GB, but only {max(0, room) / 1e9:.1f} GB can be used on the media drive.")
+    owner = os.stat(INBOX)
+    with UPLOAD_LOCK:
+        for final, _ in send:
+            if stored(final) is None:
+                make_dirs(os.path.dirname(final))
+                open(final + ".part", "ab").close()
+                os.chown(final + ".part", owner.st_uid, owner.st_gid)
+    return {"skip": skip}
+
+
+NOISE = re.compile(r"\b(480p|576p|720p|1080p|2160p|4k|uhd|hdr\d*|dv|blu ?ray|bdrip|brrip|bdremux|remux|web ?dl|web ?rip|web|hdtv|hdrip|dvdrip|dvdscr|dvd|"
+                   r"x26[45]|h ?26[45]|hevc|avc|xvid|10 ?bit|aac\d*|ac3|eac3|dts|ddp?\d*|atmos|proper|repack|extended|unrated|imax|remastered|"
+                   r"internal|limited|complete|multi|dual|softsub|hardsub|dubbed|subbed)\b.*", re.I)
+EPISODE_MARK = re.compile(r"\b(s\d{1,2} ?e\d{1,3}|\d{1,2}x\d{2,3}|season \d+|s\d{1,2})\b", re.I)
+YEAR = re.compile(r"\b(19[2-9]\d|20[0-4]\d)\b")
+
+
+def clean_title(filename):
+    raw = os.path.splitext(os.path.basename(filename))[0]
+    name = re.sub(r"[._\-]+", " ", re.sub(r"\[[^\]]*\]|\{[^}]*\}|[()]", " ", raw))
+    mark = EPISODE_MARK.search(name)
+    if mark:
+        name = name[:mark.start()]
+    year = YEAR.search(name)
+    if year and year.start() > 0:
+        name = name[:year.end()]
+    return re.sub(r"\s+", " ", NOISE.sub("", name)).strip() or raw
+
+
+def relative(paths):
+    return [os.path.relpath(p, INBOX) for p in paths]
+
+
+def total_size(paths):
+    return sum(os.path.getsize(p) for p in paths if os.path.exists(p))
+
+
+def episodic(path):
+    return EPISODE_MARK.search(re.sub(r"[._\-]+", " ", os.path.basename(path)))
+
+
+def state():
+    folders = []
+    for name in sorted(os.listdir(INBOX), key=str.lower):
+        path = os.path.join(INBOX, name)
+        if name.startswith(".") or os.path.islink(path) or not os.path.isdir(path):
+            continue
+        files = [os.path.join(r, f) for r, _, fs in os.walk(path) for f in fs]
+        vids = videos(path)
+        parts = [f for f in files if f.endswith(".part")]
+        show = any(episodic(f) for f in [path] + vids + parts)
+        if show or not vids + parts:
+            first = (vids or [p[:-5] for p in parts] or [name])[0]
+            kind = "show" if show or any(EPISODE.search(os.path.basename(f)) for f in vids) else "movie"
+            folders.append({"name": name, "videos": len(vids), "size": total_size(files), "partial": len(parts), "kind": kind,
+                            "guess": clean_title(first), "files": relative(files)})
+            continue
+        for film in sorted(set(vids) | {p[:-5] for p in parts}, key=str.lower):
+            stored = film if os.path.exists(film) else film + ".part"
+            folders.append({"name": os.path.relpath(film, INBOX), "videos": 1, "size": total_size([stored]), "partial": int(stored != film),
+                            "kind": "movie", "guess": clean_title(film), "files": relative([stored])})
+    jobs = list(JOBS.items())
+    for _, j in jobs:
+        if j["code"] == 0 and not j["dry"] and time.time() - j.get("checked", 0) > 15:
+            try:
+                j["status"] = status(j["kind"], j["ident"])
+            except (OSError, ValueError, KeyError, IndexError) as e:
+                j["status"] = [["Status", f"couldn't check right now ({type(e).__name__})", False]]
+            j["checked"] = time.time()
+    return {"version": VERSION, "free": shutil.disk_usage(INBOX).free, "floor": MIN_FREE, "folders": folders, "jobs": {
+        n: {"id": j["id"], "label": j["label"], "running": j["phase"] != "done", "queued": j["phase"] == "queued", "code": j["code"],
+            "log": "".join(j["lines"][-300:]), "status": j.get("status"), "moved": j["moved"]} for n, j in jobs}}
+
+
+def names(subs):
+    return sorted({s.get("name") or s.get("code2") for s in subs or []})
+
+
+def jellyfin_item(title, app_path, item_type):
+    found = jellyfin("/Items?" + urllib.parse.urlencode({"Recursive": "true", "IncludeItemTypes": item_type, "Fields": "Path",
+                                                         "searchTerm": re.sub(r"\s*\([^)]*\)$", "", title)}))
+    return next((i for i in found["Items"] if i.get("Path") == app_path or (i.get("Path") or "").startswith(app_path + "/")), None)
+
+
+def status(kind, ident):
+    number = int(ident.split(":")[1])
+    if kind == "movie":
+        movie = next((m for m in arr(RADARR, "/api/v3/movie") if m.get("tmdbId") == number), None)
+        if not movie or not movie.get("hasFile"):
+            return [["Library", "not in Radarr's library", False]]
+        file = movie["movieFile"]
+        lines = [["Library", f"{file['relativePath']} ({file['size'] / 1e9:.1f} GB)", True]]
+        if setting("JELLYFIN_API_KEY"):
+            shown = jellyfin_item(movie["title"], movie["path"], "Movie") is not None
+            lines.append(["Jellyfin", "showing it" if shown else "not showing it yet, it was asked to scan the folder", shown])
+        found = bazarr(f"/api/movies?radarrid[]={movie['id']}")["data"]
+        if not found:
+            lines.append(["Subtitles", "Bazarr hasn't picked it up yet", False])
+        else:
+            have, missing = names(found[0]["subtitles"]), names(found[0]["missing_subtitles"])
+            text = ", ".join(have) or "none yet"
+            if missing:
+                text += f"; still looking for {', '.join(missing)} (Bazarr tries again every few hours)"
+            lines.append(["Subtitles", text, not missing])
+        return lines
+    series = next((s for s in arr(SONARR, "/api/v3/series") if s.get("tvdbId") == number), None)
+    if not series:
+        return [["Library", "not in Sonarr's library", False]]
+    count = (series.get("statistics") or {}).get("episodeFileCount", 0)
+    lines = [["Library", f"{count} episodes of {series['title']}", count > 0]]
+    if setting("JELLYFIN_API_KEY"):
+        item = jellyfin_item(series["title"], series["path"], "Series")
+        shown = len(jellyfin(f"/Shows/{item['Id']}/Episodes")["Items"]) if item else 0
+        lines.append(["Jellyfin", f"showing {shown} of {count} episodes" + ("" if shown >= count else ", it was asked to scan the folder"), shown >= count])
+    episodes = bazarr(f"/api/episodes?seriesid[]={series['id']}")["data"]
+    missing = {}
+    for e in episodes:
+        for name in names(e["missing_subtitles"]):
+            missing[name] = missing.get(name, 0) + 1
+    if not episodes:
+        lines.append(["Subtitles", "Bazarr hasn't picked it up yet", False])
+    elif missing:
+        lines.append(["Subtitles", "; ".join(f"{n} missing in {k} of {len(episodes)} episodes" for n, k in sorted(missing.items())) + " (Bazarr tries again every few hours)", False])
+    else:
+        lines.append(["Subtitles", f"all {len(episodes)} episodes have them", True])
+    return lines
+
+
+def search(kind, term):
+    if kind == "show":
+        app, path, tag, field = SONARR, "series/lookup", "tvdb", "tvdbId"
+    else:
+        app, path, tag, field = RADARR, "movie/lookup", "tmdb", "tmdbId"
+    results = arr(app, f"/api/v3/{path}?" + urllib.parse.urlencode({"term": term})) if term.strip() else []
+    return [{"id": f"{tag}:{r[field]}", "title": r["title"], "year": r.get("year"), "info": r.get("network") or r.get("studio") or "",
+             "overview": (r.get("overview") or "")[:220], "have": bool(r.get("id"))} for r in results[:10] if r.get(field)]
+
+
+def covers(a, b):
+    return a == b or b.startswith(a + "/")
+
+
+def active():
+    return [j for j in list(JOBS.values()) if j["phase"] != "done"]
+
+
+def start(key, kind, ident, dry):
+    ready(key)
+    if kind not in ("show", "movie") or not ID.fullmatch(ident or ""):
+        raise Refused(400, "Pick a show or film first.")
+    if any(covers(j["key"], key) or covers(key, j["key"]) for j in active()):
+        raise Refused(409, "That one is already queued or being imported.")
+    if not dry and any(j["ident"] == ident and not j["dry"] for j in active()):
+        raise Refused(409, "Another file is already queued for that same title.")
+    job = {"id": next(JOB_IDS), "key": key, "label": "Preview" if dry else "Import", "phase": "queued", "code": None, "lines": [],
+           "moved": [], "kind": kind, "ident": ident, "dry": dry}
+    JOBS.pop(key, None)
+    JOBS[key] = job
+    finished = [k for k, j in list(JOBS.items()) if j["phase"] == "done"]
+    for k in finished[:max(0, len(finished) - 30)]:
+        JOBS.pop(k, None)
+    JOB_QUEUE.put(job)
+    return {"started": True, "id": job["id"]}
+
+
+def run_jobs():
+    while True:
+        job = JOB_QUEUE.get()
+        job["phase"] = "running"
+        try:
+            path = ready(job["key"])
+            before = relative(videos(path))
+            cmd = [sys.executable, os.path.abspath(__file__), path, f"--{job['kind']}", job["ident"]] + (["--dry-run"] if job["dry"] else [])
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd="/",
+                                    env={**os.environ, "PYTHONUNBUFFERED": "1"})
+            for line in proc.stdout:
+                job["lines"].append(line)
+            job["code"] = proc.wait()
+            job["moved"] = sorted(set(before) - set(relative(videos(path))))
+            if not job["dry"]:
+                remember(job["moved"])
+        except Exception as e:
+            job["lines"].append(f"Not started: {e}\n")
+            job["code"] = 1
+        job["phase"] = "done"
+
+
+def discard(key, cancel=False):
+    path = item_path(key)
+    if any(covers(j["key"], key) or covers(key, j["key"]) for j in active()):
+        raise Refused(409, "That is queued or being imported.")
+    if os.path.isdir(path):
+        gone = relative(videos(path) + [os.path.join(r, f[:-5]) for r, _, fs in os.walk(path) for f in fs if f.endswith(".part")])
+    else:
+        gone = [key]
+    with UPLOAD_LOCK:
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        else:
+            for p in (path, path + ".part"):
+                if os.path.exists(p):
+                    os.remove(p)
+            top = os.path.join(INBOX, key.split("/")[0])
+            if not any(f.lower().endswith(VIDEO + (".part",)) for _, _, fs in os.walk(top) for f in fs):
+                shutil.rmtree(top)
+    if not cancel:
+        remember(gone)
+    JOBS.pop(key, None)
+    return {"removed": True}
+
+
+ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#2e7d32"/><path d="M32 44V18M21 29l11-11 11 11M18 48h28" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+
+PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Import media</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>
+:root{color-scheme:light dark;--bg:#f6f6f8;--fg:#1d1d22;--muted:#6b6b76;--card:#fff;--line:#e3e3ea;--accent:#2e7d32;--danger:#c62828}
+@media (prefers-color-scheme:dark){:root{--bg:#16161c;--fg:#ececf1;--muted:#9a9aa8;--card:#20202a;--line:#30303c;--accent:#43a047;--danger:#ef5350}}
+body{margin:0;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+main{max-width:760px;margin:0 auto;padding:24px 16px}h1{font-size:22px;margin:0}h2{font-size:17px;margin:24px 0 8px}
+small,.muted{color:var(--muted)}p{margin:6px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:12px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+button,.btn{padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;font:inherit}
+button:disabled{opacity:.45;cursor:default}.primary{background:var(--accent);border-color:var(--accent);color:#fff}.danger{color:var(--danger)}
+input[type=search]{flex:1;min-width:180px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
+input[type=file]{display:none}progress{width:100%;height:10px}
+ul{list-style:none;padding:0;margin:10px 0 0}li label{display:flex;gap:10px;align-items:flex-start;padding:8px;border-radius:8px;cursor:pointer}li label:hover{background:var(--bg)}
+.status{margin-top:10px}.status p{margin:2px 0}.status .ok b{color:var(--accent)}
+pre{white-space:pre-wrap;background:var(--bg);border-radius:8px;padding:10px;margin:10px 0 0;max-height:320px;overflow:auto;font-size:13px}
+</style></head><body><main>
+<h1>Import media</h1><p class=muted id=free></p>
+<p class=card id=stale hidden>This page was updated on the server. Reload it (once any upload in this tab has finished).</p>
+<div class=card><b>Upload from this computer</b>
+<p class=muted>Pick a folder with the episodes of a show (any seasons), a folder of films, or the file of a film. Each film gets its own card below. Only video files are sent. If an upload stops, pick the same folder again and it carries on where it stopped.</p>
+<div class=row><label class="btn primary" id=dirBtn>Choose a folder<input type=file id=dir webkitdirectory multiple></label><label class=btn id=filesBtn>Choose files<input type=file id=files multiple accept=".mkv,.mp4,.avi,.m4v,.mov,.ts,.wmv"></label></div>
+<p id=wipeRow hidden><label><input type=checkbox id=wipe> After a successful import, delete the imported files from this computer (permanent; only works with Choose a folder)</label></p>
+<p class=muted id=wipeNote hidden>To have the originals deleted from this computer after an import, open this page in Chrome or Edge.</p>
+<div id=up hidden><p id=upText></p><progress id=upBar max=1 value=0></progress>
+<div class=row id=upButtons hidden><button id=pauseBtn>Pause</button><button class=danger id=cancelBtn>Cancel upload</button></div></div></div>
+<h2>Imports</h2><div id=list></div><p class=muted id=empty>Nothing here yet.</p>
+</main><script>
+const VIDEO = /\.(mkv|mp4|avi|m4v|mov|ts|wmv)$/i, CHUNK = 32 << 20, VERSION = "__VERSION__", cards = {}, local = {}, progress = {};
+let uploading = false, paused = false, cancelled = false;
+const $ = id => document.getElementById(id);
+const gb = n => (n / 1e9).toFixed(1) + " GB";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+async function api(path, opts = {}) {
+  const r = await fetch(path, {...opts, signal: AbortSignal.timeout(120000), headers: {"X-Media-Import": "1", ...(opts.headers || {})}});
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(body.error || r.statusText || "Request failed"), {status: r.status, body});
+  return body;
+}
+const post = (path, data) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)});
+const sizeOf = path => api("/api/upload?" + new URLSearchParams({path}));
+
+async function upload(list) {
+  let files = list.filter(({file, path}) => VIDEO.test(file.name) && !/sample/i.test(file.name) && file.size > 0 && !path.split("/").some(p => p.startsWith(".")));
+  if (!files.length) return alert("No video files in that selection.");
+  if (uploading) return alert("An upload is already running.");
+  uploading = true; paused = false; cancelled = false;
+  $("up").hidden = false; $("upButtons").hidden = false; $("pauseBtn").textContent = "Pause";
+  $("upBar").value = 0; $("upText").textContent = "Starting...";
+  let total = 0, done = 0, sent = 0, skipped = 0, earlier = 0;
+  const started = Date.now();
+  try {
+    const known = new Set((await post("/api/plan", {files: files.map(x => ({path: x.path, size: x.file.size}))})).skip);
+    earlier = known.size;
+    files = files.filter(x => !known.has(x.path));
+    total = files.reduce((a, x) => a + x.file.size, 0);
+    if (!files.length) return $("upText").textContent = "Nothing to upload: every file in it was already imported, or deleted on this page, in the last 7 days.";
+    for (const {file, path} of files) progress[path] = {size: file.size, sent: 0, state: "waiting"};
+    refresh();
+    for (const [i, {file: f, path}] of files.entries()) {
+      if (cancelled) break;
+      const p = progress[path], have = await sizeOf(path);
+      if (have.complete && have.size !== f.size) throw new Error(`${path} is already there with a different size`);
+      let pos = have.size, fails = 0;
+      while (pos < f.size && !cancelled) {
+        while (paused && !cancelled) {
+          p.state = "paused";
+          $("upText").textContent = `Paused at file ${i + 1} of ${files.length}: ${f.name}, ${gb(done + pos)} of ${gb(total)}.`;
+          await sleep(300);
+        }
+        if (cancelled) break;
+        p.state = "uploading";
+        try {
+          const end = Math.min(pos + CHUNK, f.size);
+          const r = await api("/api/upload?" + new URLSearchParams({path, offset: pos, total: f.size}), {method: "PUT", body: f.slice(pos, end)});
+          if (r.size <= pos) throw new Error("the server stored nothing");
+          sent += r.size - pos; pos = r.size; fails = 0;
+        } catch (e) {
+          if (e.status === 410) { p.state = "deleted"; skipped++; break; }
+          if ((e.status && ![409, 502, 503, 504].includes(e.status)) || ++fails > 5) throw e;
+          if (e.status !== 409) await sleep(3000);
+          pos = (await sizeOf(path).catch(() => ({size: pos}))).size;
+        }
+        p.sent = pos;
+        if (!cancelled) $("upText").textContent = `File ${i + 1} of ${files.length}: ${f.name}, ${gb(done + pos)} of ${gb(total)}, ${(sent / Math.max(1, (Date.now() - started) / 1000) / 1e6).toFixed(0)} MB/s`;
+        $("upBar").value = (done + pos) / total;
+      }
+      if (cancelled) break;
+      if (p.state !== "deleted") Object.assign(p, {state: "done", sent: f.size});
+      done += f.size;
+    }
+    if (cancelled) {
+      $("upText").textContent = "Cancelling: deleting the copied files from the server...";
+      let kept = 0;
+      for (const {path} of files) await post("/api/discard", {folder: path, cancel: true}).catch(e => { if (e.status === 409) kept++; });
+      $("upBar").value = 0;
+      $("upText").textContent = "Upload cancelled. The files it copied were deleted from the server" + (kept ? `, except ${kept} already queued or importing.` : ".");
+    } else {
+      $("upBar").value = 1;
+      $("upText").textContent = `Uploaded ${files.length - skipped} file${files.length - skipped === 1 ? "" : "s"}` + (skipped ? ` (${skipped} deleted on the page were skipped)` : ` (${gb(total)})`) +
+        (earlier ? `; left out ${earlier} already imported or deleted here earlier` : "") +
+        ". Pick the right show or film on each card below, then press Import. Imports run one after another.";
+    }
+  } catch (e) {
+    $("upText").textContent = `Upload stopped: ${e.message}. Pick the same folder again to carry on.`;
+  } finally {
+    uploading = false; $("upButtons").hidden = true;
+    for (const k of Object.keys(progress)) delete progress[k];
+    refresh();
+  }
+}
+$("pauseBtn").onclick = () => { paused = !paused; $("pauseBtn").textContent = paused ? "Resume" : "Pause"; };
+$("cancelBtn").onclick = () => {
+  if (!confirm("Stop this upload and delete the files it already copied to the server? Files on this computer are not touched.")) return;
+  cancelled = true; paused = false; $("upButtons").hidden = true; $("upText").textContent = "Cancelling after the current piece...";
+};
+$("dir").onchange = e => { const fs = [...e.target.files]; e.target.value = ""; if (fs.length) upload(fs.map(f => ({file: f, path: f.webkitRelativePath}))); };
+$("files").onchange = e => {
+  const fs = [...e.target.files]; e.target.value = "";
+  if (fs.length) upload(fs.map(f => ({file: f, path: fs[0].name.replace(/\.[^.]+$/, "") + "/" + f.name})));
+};
+if (window.showDirectoryPicker) {
+  $("wipeRow").hidden = false;
+  $("wipe").checked = localStorage.wipe === "1";
+  $("wipe").onchange = () => { localStorage.wipe = $("wipe").checked ? "1" : ""; };
+} else $("wipeNote").hidden = false;
+async function walk(dir, prefix, entries, dirs) {
+  for await (const [name, h] of dir.entries()) {
+    if (name.startsWith(".")) continue;
+    if (h.kind === "directory") { dirs.push({parent: dir, name}); await walk(h, `${prefix}/${name}`, entries, dirs); }
+    else if (VIDEO.test(name)) entries.push({parent: dir, name, path: `${prefix}/${name}`, file: await h.getFile()});
+  }
+}
+$("dirBtn").onclick = async e => {
+  if (!$("wipe").checked) return;
+  e.preventDefault();
+  if (uploading) return alert("An upload is already running.");
+  let dir;
+  try { dir = await showDirectoryPicker({mode: "readwrite"}); } catch { return; }
+  const entries = [], dirs = [];
+  await walk(dir, dir.name, entries, dirs);
+  local[dir.name] = {entries, dirs, jobs: {}, wiped: new Set(), notes: {}};
+  upload(entries);
+};
+$("filesBtn").onclick = e => {
+  if ($("wipe").checked && !confirm("Deleting the originals only works with Choose a folder. Upload these files without deleting them afterwards?")) e.preventDefault();
+};
+async function wipe(loc, key, moved) {
+  const gone = new Set(moved);
+  let removed = 0, failed = 0;
+  for (const x of loc.entries) {
+    if (x.removed || !gone.has(x.path)) continue;
+    try { await x.parent.removeEntry(x.name); x.removed = true; removed++; } catch { failed++; }
+  }
+  for (const d of [...loc.dirs].reverse()) await d.parent.removeEntry(d.name).catch(() => {});
+  loc.notes[key] = `Deleted ${removed} imported file${removed === 1 ? "" : "s"} from this computer` + (failed ? `; ${failed} could not be deleted` : "") + ".";
+  refresh();
+}
+addEventListener("beforeunload", e => { if (uploading) e.preventDefault(); });
+
+async function search(c) {
+  const kind = c.kind.show.checked ? "show" : "movie";
+  c.results.replaceChildren(el("li", {className: "muted", textContent: "Searching..."}));
+  try {
+    const hits = await api("/api/search?" + new URLSearchParams({kind, q: c.q.value}));
+    c.results.replaceChildren(...hits.map(h => el("li", {}, el("label", {},
+      el("input", {type: "radio", name: "pick-" + c.dataset.name, value: h.id}),
+      el("span", {}, el("b", {textContent: `${h.title} (${h.year})`}), el("small", {textContent: h.have ? "  already in your library" : ""}), el("br"),
+        el("small", {textContent: [h.info, h.overview].filter(Boolean).join(". ")}))))));
+    if (!hits.length) c.results.replaceChildren(el("li", {className: "muted", textContent: "No matches. Try another spelling."}));
+  } catch (e) { c.results.replaceChildren(el("li", {className: "muted", textContent: e.message})); }
+}
+async function run(c, dry) {
+  const chosen = c.results.querySelector("input:checked");
+  if (!chosen) return alert("Pick the right show or film in the list first.");
+  try {
+    const r = await post("/api/import", {folder: c.dataset.name, kind: c.kind.show.checked ? "show" : "movie", id: chosen.value, dry});
+    const loc = local[c.dataset.name.split("/")[0]];
+    if (!dry && loc) loc.jobs[c.dataset.name] = r.id;
+  } catch (e) { alert(e.message); }
+  refresh();
+}
+async function discard(c) {
+  if (!confirm(`Delete "${c.dataset.name.split("/").pop()}" from the import folder on the server?`)) return;
+  try { await post("/api/discard", {folder: c.dataset.name}); } catch (e) { alert(e.message); }
+  refresh();
+}
+function card(name) {
+  const c = el("div", {className: "card"});
+  c.dataset.name = name;
+  c.info = el("small");
+  c.kind = {show: el("input", {type: "radio", name: "kind-" + name, value: "show"}), movie: el("input", {type: "radio", name: "kind-" + name, value: "movie"})};
+  c.q = el("input", {type: "search", placeholder: "Title", onkeydown: e => { if (e.key === "Enter") search(c); }});
+  c.results = el("ul");
+  c.log = el("pre", {hidden: true});
+  c.status = el("div", {className: "status"});
+  c.buttons = [el("button", {textContent: "Preview", onclick: () => run(c, true)}), el("button", {className: "primary", textContent: "Import", onclick: () => run(c, false)}),
+    el("button", {className: "danger", textContent: "Delete", onclick: () => discard(c)})];
+  Object.values(c.kind).forEach(r => r.onchange = () => search(c));
+  c.controls = el("div", {}, el("div", {className: "row"}, el("label", {}, c.kind.show, " Show"), el("label", {}, c.kind.movie, " Film"), c.q,
+    el("button", {textContent: "Search", onclick: () => search(c)})), c.results, el("div", {className: "row"}, ...c.buttons));
+  const where = name.split("/");
+  c.append(el("div", {}, el("b", {textContent: where.pop()}), "  ", where.length ? el("small", {textContent: `in ${where.join("/")}  `}) : "", c.info),
+    c.controls, c.status, c.log);
+  return c;
+}
+async function refresh() {
+  let st;
+  try { st = await api("/api/state"); } catch (e) { $("free").textContent = e.message; return; }
+  $("free").textContent = `${gb(st.free)} free on the media drive`;
+  $("stale").hidden = !st.version || st.version === VERSION;
+  const names = new Set([...st.folders.map(f => f.name), ...Object.keys(st.jobs)]);
+  for (const n of Object.keys(cards)) if (!names.has(n)) { cards[n].remove(); delete cards[n]; }
+  for (const n of names) {
+    const f = st.folders.find(x => x.name === n), j = st.jobs[n], file = n.includes("/");
+    const c = cards[n] || (cards[n] = card(n));
+    if (f && !c.kindSet) { c.kindSet = true; c.kind[f.kind].checked = true; }
+    if (f && f.guess && !c.guessed) { c.guessed = true; c.kind[f.kind].checked = true; c.q.value = f.guess; search(c); }
+    const mine = Object.entries(progress).filter(([p]) => p === n || p.startsWith(n + "/")).map(([, x]) => x);
+    const left = mine.filter(x => x.state !== "done" && x.state !== "deleted");
+    const upNote = !left.length ? "" : left.some(x => x.state === "uploading") ? "uploading now" : left.some(x => x.state === "paused") ? "paused" : "waiting its turn";
+    c.info.textContent = !f ? (file ? "imported" : "folder imported and emptied") : upNote ?
+      `${file ? "" : `${mine.length} videos, `}${gb(mine.reduce((a, x) => a + x.sent, 0))} of ${gb(mine.reduce((a, x) => a + x.size, 0))} uploaded, ${upNote}` :
+      `${file ? "" : `${f.videos} videos, `}${gb(f.size)}${f.partial ? ", upload not finished" : ""}`;
+    c.controls.hidden = !f;
+    c.buttons.forEach(b => b.disabled = !f || (j && j.running) || (f.partial > 0 && b !== c.buttons[2]));
+    if (j) {
+      c.log.hidden = false;
+      c.log.textContent = `${j.label}\n${j.log}${j.queued ? "Queued: starts when the import before it finishes." : j.running ? "\nRunning..." : j.code ? `\nStopped (exit ${j.code}).` : "\nDone."}`;
+      c.status.replaceChildren(...(j.status || []).map(([label, text, ok]) =>
+        el("p", {className: ok ? "ok" : "muted"}, el("b", {textContent: `${ok ? "\u2713" : "\u2026"} ${label}: `}), text)));
+      if (j.status) c.status.append(el("p", {className: "muted", textContent: "Updates by itself every few seconds."}));
+      const loc = local[n.split("/")[0]];
+      if (loc && loc.jobs[n] === j.id && !j.running && j.code === 0 && !loc.wiped.has(j.id)) { loc.wiped.add(j.id); wipe(loc, n, j.moved || []); }
+      if (loc && loc.notes[n]) c.status.append(el("p", {className: "ok", textContent: loc.notes[n]}));
+    }
+  }
+  const order = [...names].map(n => cards[n]);
+  if (order.some((c, i) => $("list").children[i] !== c) || $("list").children.length !== order.length) $("list").replaceChildren(...order);
+  $("empty").hidden = names.size > 0;
+}
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+</script></body></html>"""
+
+
+VERSION = hashlib.sha1(PAGE.encode()).hexdigest()[:10]
+
+
+class Web(http.server.BaseHTTPRequestHandler):
+    timeout = 120
+    allow = {a.strip() for a in setting("MEDIA_IMPORT_ALLOW").split(",") if a.strip()}
+    password = setting("MEDIA_IMPORT_PASSWORD")
+
+    def permitted(self, changing=False):
+        if self.allow and self.client_address[0] not in self.allow:
+            self.send(403, {"error": "Forbidden"})
+            return False
+        if self.password:
+            want = "Basic " + base64.b64encode(f"admin:{self.password}".encode()).decode()
+            if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), want.encode()):
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Import media"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return False
+        if changing and self.headers.get("X-Media-Import") != "1":
+            self.send(403, {"error": "Missing X-Media-Import header"})
+            return False
+        return True
+
+    def send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_api(self, action):
+        try:
+            self.send(200, action())
+        except Refused as e:
+            self.send(e.code, {"error": str(e), **e.extra})
+        except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError) as e:
+            self.send(500, {"error": f"{type(e).__name__}: {e}"})
+
+    def query(self):
+        url = urllib.parse.urlparse(self.path)
+        return url.path, {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+
+    def do_GET(self):
+        if not self.permitted():
+            return
+        path, q = self.query()
+        if path == "/":
+            self.send(200, PAGE.replace("__VERSION__", VERSION).encode(), "text/html; charset=utf-8")
+        elif path in ("/favicon.svg", "/favicon.ico"):
+            self.send(200, ICON.encode(), "image/svg+xml")
+        elif path == "/api/state":
+            self.handle_api(state)
+        elif path == "/api/search":
+            self.handle_api(lambda: search(q.get("kind"), q.get("q", "")))
+        elif path == "/api/upload":
+            self.handle_api(lambda: upload_size(q.get("path", "")))
+        else:
+            self.send(404, {"error": "Not found"})
+
+    def do_PUT(self):
+        if not self.permitted(changing=True):
+            return
+        path, q = self.query()
+        if path != "/api/upload":
+            return self.send(404, {"error": "Not found"})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > CHUNK_MAX:
+            return self.send(413, {"error": "Piece too large."})
+        data = self.rfile.read(length)
+        if len(data) != length:
+            return self.send(400, {"error": "Upload interrupted."})
+        self.handle_api(lambda: receive(q.get("path", ""), int(q["offset"]), int(q["total"]), data))
+
+    def do_POST(self):
+        if not self.permitted(changing=True):
+            return
+        path, _ = self.query()
+        length = min(int(self.headers.get("Content-Length") or 0), 4 << 20)
+        data = json.loads(self.rfile.read(length) or b"{}")
+        if path == "/api/import":
+            self.handle_api(lambda: start(data.get("folder"), data.get("kind"), data.get("id"), bool(data.get("dry"))))
+        elif path == "/api/discard":
+            self.handle_api(lambda: discard(data.get("folder"), bool(data.get("cancel"))))
+        elif path == "/api/plan":
+            self.handle_api(lambda: plan(data.get("files") or []))
+        else:
+            self.send(404, {"error": "Not found"})
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write(f"{self.client_address[0]} {fmt % args}\n")
+
+
+def serve(listen):
+    if not Web.allow and not Web.password:
+        sys.exit("Set MEDIA_IMPORT_ALLOW or MEDIA_IMPORT_PASSWORD in /etc/default/media-stack before serving the page.")
+    if not os.path.isdir(INBOX):
+        parent = os.stat(os.path.dirname(INBOX))
+        os.makedirs(INBOX)
+        os.chown(INBOX, parent.st_uid, parent.st_gid)
+    host, _, port = listen.rpartition(":")
+    threading.Thread(target=run_jobs, daemon=True).start()
+    http.server.ThreadingHTTPServer((host or "0.0.0.0", int(port)), Web).serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Import a folder of episodes, a film's folder or one video file into Sonarr or Radarr, renamed, then fetch subtitles.")
+    parser.add_argument("folder", nargs="?", help="folder, or a single video file")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--show", nargs="?", const="", help="TV show as Sonarr names it, e.g. \"MasterChef (US)\", or tvdb:<id>")
+    group.add_argument("--movie", nargs="?", const="", help="film, e.g. \"Heat (1995)\", or tmdb:<id>")
+    parser.add_argument("--profile", default="Any", help="quality profile for a show or film that isn't added yet")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--serve", action="store_true", help="serve the upload and import web page instead")
+    parser.add_argument("--listen", default=setting("MEDIA_IMPORT_LISTEN", "0.0.0.0:8098"), help="address:port for --serve")
+    args = parser.parse_args()
+    if args.serve:
+        serve(args.listen)
+        return
+    if not args.folder:
+        parser.error("give a folder, or --serve")
+    path = os.path.abspath(args.folder)
+    if not os.path.isdir(path) and not (os.path.isfile(path) and path.lower().endswith(VIDEO)):
+        sys.exit(f"{path} is not a folder or a video file")
+    is_movie = args.movie is not None or (args.show is None and not any(EPISODE.search(os.path.basename(f)) for f in videos(path)))
+    if is_movie:
+        import_movie(path, args.movie, args.profile, args.dry_run)
+    else:
+        import_show(path, args.show, args.profile, args.dry_run)
+    if not args.dry_run:
+        target = path if os.path.isdir(path) else os.path.dirname(path)
+        inbox, real = os.path.realpath(INBOX), os.path.realpath(target)
+        if real != inbox and (target == path or real.startswith(inbox + os.sep)):
+            tidy(target)
+
+
+if __name__ == "__main__":
+    main()

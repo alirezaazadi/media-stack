@@ -1,0 +1,12 @@
+[Unit]
+Description=Web page to upload and import your own episodes or films
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/media-import --serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

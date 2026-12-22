@@ -1,0 +1,4 @@
+[[roles]]
+name = "read only status"
+routes = ["GET /v1/publicip/ip", "GET /v1/portforward", "GET /v1/openvpn/portforwarded"]
+auth = "none"

@@ -1,0 +1,16 @@
+---
+- resources:
+    label: Server
+    expanded: true
+    cpu: true
+    memory: true
+    uptime: true
+- datetime:
+    text_size: xl
+    format:
+      weekday: short
+      day: numeric
+      month: short
+      hour: 2-digit
+      minute: 2-digit
+      hour12: false

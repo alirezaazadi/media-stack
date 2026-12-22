@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import hmac
+import http.server
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULTS = "/etc/default/media-stack"
+ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#c62828"/><path d="M22 20h20M28 20v-4h8v4M24 24l2 26h12l2-26" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><path d="M30 30v14M34 30v14" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>'
+
+
+def setting(name, default=""):
+    if name in os.environ:
+        return os.environ[name]
+    if os.path.exists(DEFAULTS):
+        for line in open(DEFAULTS):
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip()
+    return default
+
+
+CONFIG = setting("CONFIG_DIR", "/opt/media-stack/config")
+SEERR = setting("SEERR_URL", "http://127.0.0.1:5055")
+APPS = {
+    "radarr": {"port": 7878, "kind": "movie", "label": "Movie", "history": "history/movie?movieId={}",
+               "delete": "movie/{}?deleteFiles=true&addImportExclusion=false"},
+    "sonarr": {"port": 8989, "kind": "series", "label": "Show", "history": "history/series?seriesId={}",
+               "delete": "series/{}?deleteFiles=true&addImportListExclusion=false"},
+}
+
+
+class Failed(Exception):
+    pass
+
+
+def request(url, headers, method="GET"):
+    req = urllib.request.Request(url, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=60) as r:
+        raw = r.read()
+    return json.loads(raw) if raw.strip() else None
+
+
+def arr(app, path, method="GET"):
+    key = re.search(r"<ApiKey>([^<]+)", open(f"{CONFIG}/{app}/config.xml").read()).group(1)
+    return request(f"http://127.0.0.1:{APPS[app]['port']}/api/v3/{path}", {"X-Api-Key": key}, method)
+
+
+def seerr(path, method="GET"):
+    key = json.load(open(f"{CONFIG}/seerr/settings.json"))["main"]["apiKey"]
+    return request(f"{SEERR}/api/v1/{path}", {"X-Api-Key": key}, method)
+
+
+def qbit(path, data=None):
+    cmd = ["docker", "exec", "qbittorrent", "curl", "-s", "--max-time", "30"]
+    if data:
+        cmd += ["--data", data]
+    out = subprocess.run(cmd + [f"http://localhost:8080/api/v2/{path}"], capture_output=True, text=True, timeout=60)
+    if out.returncode:
+        raise Failed(f"Cannot reach qBittorrent: {out.stderr.strip()}")
+    return json.loads(out.stdout) if out.stdout.strip().startswith("[") else out.stdout
+
+
+def gb(n):
+    return f"{(n or 0) / 1e9:.1f} GB"
+
+
+def size_of(item):
+    return item.get("sizeOnDisk", (item.get("statistics") or {}).get("sizeOnDisk"))
+
+
+def library():
+    return [(app, item) for app, conf in APPS.items() for item in arr(app, conf["kind"])]
+
+
+def find(query):
+    q = query.lower()
+    hits = [h for h in library() if q in h[1]["title"].lower()]
+    exact = [h for h in hits if h[1]["title"].lower() == q]
+    return exact or hits
+
+
+def lookup(app, item_id):
+    return arr(app, f"{APPS[app]['kind']}/{int(item_id)}")
+
+
+def seerr_media(app, item):
+    tmdb = item.get("tmdbId")
+    if not tmdb:
+        return None
+    try:
+        info = seerr(f"{'movie' if app == 'radarr' else 'tv'}/{tmdb}").get("mediaInfo")
+    except (OSError, urllib.error.URLError, KeyError, ValueError):
+        return None
+    return info.get("id") if info else None
+
+
+def plan(app, item):
+    history = arr(app, APPS[app]["history"].format(item["id"]))
+    hashes = sorted({(h.get("downloadId") or "").lower() for h in history} - {""})
+    torrents = qbit("torrents/info?hashes=" + "|".join(hashes)) if hashes else []
+    return {"app": app, "item": item, "hashes": hashes, "torrents": torrents, "media_id": seerr_media(app, item)}
+
+
+def describe(p):
+    item = p["item"]
+    lines = [f"{APPS[p['app']]['label']}: {item['title']} ({item.get('year')})",
+             f"  library folder: {item['path']} ({gb(size_of(item))})"]
+    lines += [f"  torrent: {t['name']} ({gb(t['size'])}, {t['state']}), with its downloaded files" for t in p["torrents"]]
+    if not p["torrents"]:
+        lines.append("  torrents: none left in qBittorrent")
+    lines.append(f"  Seerr entry: {'yes, it can be requested again afterwards' if p['media_id'] else 'none'}")
+    return lines
+
+
+def remove(p):
+    app, item = p["app"], p["item"]
+    if p["torrents"]:
+        qbit("torrents/delete", "hashes=" + "|".join(t["hash"] for t in p["torrents"]) + "&deleteFiles=true")
+    arr(app, APPS[app]["delete"].format(item["id"]), "DELETE")
+    if p["media_id"]:
+        seerr(f"media/{p['media_id']}", "DELETE")
+    left = [t["name"] for t in qbit("torrents/info?hashes=" + "|".join(p["hashes"]))] if p["hashes"] else []
+    still = any(i["id"] == item["id"] for i in arr(app, APPS[app]["kind"]))
+    if left or still:
+        raise Failed(f"Not everything was removed: torrents left {left}, still in {app}: {still}")
+
+
+PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Remove media</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>
+:root{color-scheme:light dark;--bg:#f6f6f8;--fg:#1d1d22;--muted:#6b6b76;--card:#fff;--line:#e3e3ea;--danger:#c62828}
+@media (prefers-color-scheme:dark){:root{--bg:#16161c;--fg:#ececf1;--muted:#9a9aa8;--card:#20202a;--line:#30303c;--danger:#ef5350}}
+body{margin:0;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+main{max-width:760px;margin:0 auto;padding:24px 16px 90px}h1{font-size:22px;margin:0 0 16px}small,.muted{color:var(--muted)}
+input[type=search]{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);font:inherit;margin-bottom:12px}
+button{padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;font:inherit}
+button:disabled{opacity:.45;cursor:default}.danger{background:var(--danger);border-color:var(--danger);color:#fff}
+ul{list-style:none;padding:0;margin:0;background:var(--card);border:1px solid var(--line);border-radius:10px}
+li{display:flex;align-items:center;gap:12px;padding:8px 14px;border-top:1px solid var(--line)}li:first-child{border-top:0}
+li label{flex:1;display:flex;gap:12px;align-items:center;cursor:pointer}
+.bar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:12px 16px}
+.bar div{max-width:760px;margin:0 auto;display:flex;gap:8px;align-items:center}.bar span{flex:1}
+dialog{max-width:640px;width:calc(100% - 32px);border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);padding:20px}
+dialog::backdrop{background:rgba(0,0,0,.5)}dialog h2{margin:0 0 12px;font-size:19px}
+pre{white-space:pre-wrap;background:var(--bg);border-radius:8px;padding:10px;margin:0 0 10px;font-size:13px}pre.bad{color:var(--danger)}
+.actions{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
+</style></head><body><main>
+<h1>Remove media</h1>
+<input type=search id=q placeholder="Search movies and shows (typos are fine)" autofocus>
+<ul id=list><li class=muted>Loading...</li></ul>
+</main>
+<div class=bar><div><span id=count>Nothing selected</span><button id=clear>Clear</button><button class=danger id=removeSel disabled>Remove selected</button></div></div>
+<dialog id=dlg><h2 id=dlgTitle></h2><div id=dlgBody></div><div class=actions><button id=dlgCancel>Cancel</button><button class=danger id=dlgGo>Delete everything</button></div></dialog>
+<script>
+let items = [], busy = false;
+const selected = new Set();
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+async function post(path, data) {
+  const r = await fetch(path, {method: "POST", headers: {"X-Media-Remove": "1", "Content-Type": "application/json"}, body: JSON.stringify(data)});
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || r.statusText);
+  return body;
+}
+const norm = s => s.normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
+function typos(a, b) {
+  const d = Array.from({length: a.length + 1}, (_, i) => Array.from({length: b.length + 1}, (_, j) => i || j));
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+  }
+  return d[a.length][b.length];
+}
+function score(title, query) {
+  const q = norm(query), t = norm(title);
+  if (!q) return 1;
+  if (t.includes(q)) return 100;
+  if (t.replace(/ /g, "").includes(q.replace(/ /g, ""))) return 90;
+  const single = t.split(" "), words = [...single, ...single.slice(1).map((w, i) => single[i] + w)];
+  let total = 0;
+  for (const w of q.split(" ")) {
+    const allowed = w.length >= 8 ? 2 : w.length >= 3 ? 1 : 0;
+    let best = 0;
+    for (const tw of words) {
+      if (tw.startsWith(w)) best = 3;
+      else if (allowed && Math.min(typos(w, tw), typos(w, tw.slice(0, w.length))) <= allowed) best = Math.max(best, 2);
+    }
+    if (!best) return 0;
+    total += best;
+  }
+  return total;
+}
+function render() {
+  const q = $("q").value;
+  const shown = items.map(i => [score(`${i.title} ${i.year}`, q), i]).filter(([s]) => s > 0)
+    .sort((a, b) => b[0] - a[0] || a[1].title.localeCompare(b[1].title)).map(([, i]) => i);
+  $("list").replaceChildren(...shown.map(i => {
+    const key = `${i.app}:${i.id}`;
+    const box = el("input", {type: "checkbox", checked: selected.has(key), onchange: () => { box.checked ? selected.add(key) : selected.delete(key); bar(); }});
+    return el("li", {}, el("label", {}, box, el("span", {}, i.title, " ", el("small", {textContent: `(${i.year}) · ${i.label} · ${i.size}`}))),
+      el("button", {textContent: "Remove", onclick: () => ask([key])}));
+  }));
+  if (!shown.length) $("list").replaceChildren(el("li", {className: "muted", textContent: items.length ? "Nothing matches." : "The library is empty."}));
+}
+function bar() {
+  $("count").textContent = selected.size ? `${selected.size} selected` : "Nothing selected";
+  $("removeSel").disabled = !selected.size;
+}
+async function load() {
+  try { items = await (await fetch("/api/library")).json(); }
+  catch (e) { $("list").replaceChildren(el("li", {textContent: "Could not load the library: " + e.message})); return; }
+  for (const k of [...selected]) if (!items.some(i => `${i.app}:${i.id}` === k)) selected.delete(k);
+  render(); bar();
+}
+async function ask(keys) {
+  const chosen = keys.map(k => { const [app, id] = k.split(":"); return {app, id: Number(id)}; });
+  $("dlgTitle").textContent = "Remove for good?";
+  $("dlgBody").replaceChildren(el("p", {className: "muted", textContent: "Checking what will be deleted..."}));
+  $("dlgGo").hidden = false; $("dlgGo").disabled = true; $("dlgCancel").disabled = false; $("dlgCancel").textContent = "Cancel";
+  $("dlg").showModal();
+  try {
+    const plans = await post("/api/plan", {items: chosen});
+    $("dlgBody").replaceChildren(...plans.map(p => el("pre", {textContent: p.lines.join("\n")})));
+    $("dlgGo").textContent = chosen.length === 1 ? "Delete everything" : `Delete all ${chosen.length}`;
+    $("dlgGo").disabled = false;
+    $("dlgGo").onclick = async () => {
+      busy = true; $("dlgGo").disabled = true; $("dlgCancel").disabled = true; $("dlgTitle").textContent = "Removing...";
+      const done = await post("/api/remove", {items: chosen}).catch(e => [{ok: false, lines: [e.message]}]);
+      busy = false;
+      $("dlgTitle").textContent = done.every(r => r.ok) ? "Removed" : "Not everything was removed";
+      $("dlgBody").replaceChildren(...done.map(r => el("pre", {className: r.ok ? "" : "bad", textContent: r.lines.join("\n")})),
+        el("p", {className: "muted", textContent: "Jellyfin drops them at its next library scan."}));
+      $("dlgGo").hidden = true; $("dlgCancel").disabled = false; $("dlgCancel").textContent = "Close";
+      for (const k of keys) selected.delete(k);
+      load();
+    };
+  } catch (e) { $("dlgBody").replaceChildren(el("pre", {className: "bad", textContent: e.message})); }
+}
+$("dlgCancel").onclick = () => $("dlg").close();
+$("dlg").addEventListener("cancel", e => { if (busy) e.preventDefault(); });
+$("q").oninput = render;
+$("clear").onclick = () => { selected.clear(); render(); bar(); };
+$("removeSel").onclick = () => ask([...selected]);
+load();
+</script></body></html>"""
+
+
+def removal(app, item_id):
+    try:
+        p = plan(app, lookup(app, item_id))
+        remove(p)
+        return {"ok": True, "lines": describe(p)}
+    except (Failed, OSError, urllib.error.URLError, KeyError, ValueError) as e:
+        return {"ok": False, "lines": [f"{APPS[app]['label']} {item_id}: {e}"]}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    allow = {a.strip() for a in setting("MEDIA_REMOVE_ALLOW").split(",") if a.strip()}
+    password = setting("MEDIA_REMOVE_PASSWORD")
+
+    def permitted(self, changing=False):
+        if self.allow and self.client_address[0] not in self.allow:
+            self.send(403, {"error": "Forbidden"})
+            return False
+        if self.password:
+            sent = self.headers.get("Authorization", "")
+            want = "Basic " + base64.b64encode(f"admin:{self.password}".encode()).decode()
+            if not hmac.compare_digest(sent.encode(), want.encode()):
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Remove media"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return False
+        if changing and self.headers.get("X-Media-Remove") != "1":
+            self.send(403, {"error": "Missing X-Media-Remove header"})
+            return False
+        return True
+
+    def send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def api(self, action):
+        try:
+            self.send(200, action())
+        except (Failed, OSError, urllib.error.URLError, KeyError, ValueError) as e:
+            self.send(500, {"error": str(e)})
+
+    def do_GET(self):
+        if not self.permitted():
+            return
+        path = urllib.parse.urlparse(self.path).path
+        if path in ("/favicon.svg", "/favicon.ico"):
+            self.send(200, ICON.encode(), "image/svg+xml")
+        elif path == "/":
+            self.send(200, PAGE.encode(), "text/html; charset=utf-8")
+        elif path == "/api/library":
+            self.api(lambda: [{"app": a, "id": i["id"], "title": i["title"], "year": i.get("year"), "label": APPS[a]["label"], "size": gb(size_of(i))}
+                              for a, i in library()])
+        else:
+            self.send(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if not self.permitted(changing=True):
+            return
+        path = urllib.parse.urlparse(self.path).path
+        data = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 65536)) or b"{}")
+        chosen = [(i["app"], int(i["id"])) for i in data.get("items", []) if i.get("app") in APPS]
+        if path == "/api/plan":
+            self.api(lambda: [{"app": a, "id": i, "lines": describe(plan(a, lookup(a, i)))} for a, i in chosen])
+        elif path == "/api/remove":
+            self.api(lambda: [removal(a, i) for a, i in chosen])
+        else:
+            self.send(404, {"error": "Not found"})
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write(f"{self.client_address[0]} {fmt % args}\n")
+
+
+def serve(listen):
+    if not Handler.allow and not Handler.password:
+        sys.exit("Set MEDIA_REMOVE_ALLOW or MEDIA_REMOVE_PASSWORD in /etc/default/media-stack before serving the page.")
+    host, _, port = listen.rpartition(":")
+    http.server.ThreadingHTTPServer((host or "0.0.0.0", int(port)), Handler).serve_forever()
+
+
+def main():
+    p = argparse.ArgumentParser(description="Delete a movie or show everywhere: library files, its torrents and their downloaded files, and its Seerr entry.")
+    p.add_argument("title", nargs="*", help="title, or part of it")
+    p.add_argument("--dry-run", action="store_true", help="show what would be deleted, delete nothing")
+    p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    p.add_argument("--serve", action="store_true", help="serve the web page instead")
+    p.add_argument("--listen", default=setting("MEDIA_REMOVE_LISTEN", "0.0.0.0:8099"), help="address:port for --serve")
+    a = p.parse_args()
+    if a.serve:
+        serve(a.listen)
+        return
+    if not a.title:
+        p.error("give a title, or --serve")
+
+    hits = find(" ".join(a.title))
+    if not hits:
+        sys.exit("Nothing in Radarr or Sonarr matches that title.")
+    if len(hits) > 1:
+        print("More than one match. Use the full title:")
+        for app, item in hits:
+            print(f"  {item['title']} ({item.get('year')})  [{app}]")
+        sys.exit(2)
+
+    try:
+        pl = plan(*hits[0])
+        print("\n".join(describe(pl)))
+        if a.dry_run:
+            print("Dry run: nothing deleted.")
+            return
+        if not a.yes:
+            try:
+                answer = input("This deletes the files for good. Type yes to continue: ")
+            except EOFError:
+                sys.exit("\nNo terminal to confirm on. Run it with ssh -t, or add --yes.")
+            if answer.strip().lower() != "yes":
+                sys.exit("Cancelled.")
+        remove(pl)
+    except Failed as e:
+        sys.exit(str(e))
+    print("Done. Jellyfin drops it at its next library scan.")
+
+
+if __name__ == "__main__":
+    main()

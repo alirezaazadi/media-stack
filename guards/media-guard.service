@@ -1,0 +1,9 @@
+[Unit]
+Description=Check media and download files are what they claim to be; quarantine anything else
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+EnvironmentFile=/etc/default/media-stack
+ExecStart=/usr/local/sbin/media-guard

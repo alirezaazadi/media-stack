@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+import json
+import os
+import urllib.request
+
+OUT = os.environ.get("STATUS_DIR", "/var/lib/media-stack")
+SETTINGS = os.path.join(os.environ.get("CONFIG_DIR", "/opt/media-stack/config"), "seerr", "settings.json")
+BASE = os.environ.get("SEERR_URL", "http://127.0.0.1:5055") + "/api/v1"
+REQUEST_STATE = {1: "Waiting for approval", 3: "Declined", 4: "Failed"}
+MEDIA_STATE = {2: "Approved", 3: "Searching", 4: "Partly available", 5: "Available", 6: "Blocklisted", 7: "Deleted"}
+
+
+def get(path):
+    key = json.load(open(SETTINGS))["main"]["apiKey"]
+    req = urllib.request.Request(BASE + path, headers={"X-Api-Key": key})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def state(request):
+    if request["status"] in REQUEST_STATE:
+        return REQUEST_STATE[request["status"]]
+    media = request["media"]
+    suffix = "4k" if request["is4k"] else ""
+    queue = media.get("downloadStatus" + suffix) or []
+    size = sum(q.get("size") or 0 for q in queue)
+    if size:
+        left = sum(q.get("sizeLeft") or 0 for q in queue)
+        return f"Downloading {(size - left) * 100 // size}%"
+    return MEDIA_STATE.get(media.get("status" + suffix), "Approved")
+
+
+def describe(request):
+    media = request["media"]
+    try:
+        info = get(f"/{media['mediaType']}/{media['tmdbId']}")
+    except Exception:
+        info = {}
+    title = info.get("title") or info.get("name") or f"TMDB {media['tmdbId']}"
+    year = (info.get("releaseDate") or info.get("firstAirDate") or "")[:4]
+    name = f"{title} ({year})" if year else title
+    if request["is4k"]:
+        name += " 4K"
+    who = (request.get("requestedBy") or {}).get("displayName") or "someone"
+    return {"title": name, "state": f"{who}, {state(request)}"}
+
+
+try:
+    items = [describe(r) for r in get("/request?take=8&skip=0&sort=added&filter=all")["results"]]
+    items = items or [{"title": "No requests yet", "state": ""}]
+except Exception as e:
+    items = [{"title": "Seerr unreachable", "state": type(e).__name__}]
+
+os.makedirs(OUT, exist_ok=True)
+tmp = os.path.join(OUT, "requests.json.tmp")
+with open(tmp, "w") as f:
+    json.dump({"requests": items}, f)
+os.replace(tmp, os.path.join(OUT, "requests.json"))
