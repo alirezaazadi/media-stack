@@ -244,6 +244,7 @@ services:
       - HOMEPAGE_VAR_QBIT_PASS=${QBIT_PASSWORD}
     volumes:
       - ${CONFIG_DIR}/homepage:/app/config
+      - ${CONFIG_DIR}/homepage/images:/app/public/images/wall:ro
     ports: ["3000:3000"]
     depends_on: [socket-proxy]
     networks: [default, docker-proxy]

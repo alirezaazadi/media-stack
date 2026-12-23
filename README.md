@@ -13,7 +13,7 @@ Every app that talks to the internet does it through a **WireGuard VPN with a ki
 
 One script wires all the apps together (download client, folders, naming, filters, FlareSolverr, indexers, subtitles), and a ready-made **Homepage** dashboard shows everything live.
 
-![Homepage dashboard of the stack](docs/images/homepage-desktop.png)
+![Homepage dashboard of the stack](docs/images/homepage-desktop.webp)
 
 ```mermaid
 flowchart LR
@@ -147,15 +147,15 @@ Put the Jellyfin API key in `.env` as `JELLYFIN_API_KEY` and run `sudo ./configu
 
 Open `http://<host IP>:3000`.
 
-<p align="center"><img src="docs/images/homepage-phone.png" alt="Homepage on a phone" width="320"></p>
+<p align="center"><img src="docs/images/homepage-phone.webp" alt="Homepage on a phone" width="320"></p>
 
-The screenshots show real library numbers with sample data in the VPN and request tiles.
+The screenshots show this template with sample data.
 
 - **Layout:**
   - The **Media** group shows Jellyfin (with now playing and the media check), Requests (Seerr counts and the latest requests), qBittorrent and the VPN (exit IP, leak check, kill switch).
   - The **Library** group shows Sonarr, Radarr, Prowlarr and Bazarr.
-- **Look:** the theme is Dracula colours with live refresh every 10 seconds (`custom.css`, `custom.js`).
-- **Editing:** the files live in `CONFIG_DIR/homepage`; edit them there.
+- **Look:** glass tiles in aurora colours over a photo, with a big clock and a live refresh every 10 seconds (`custom.css`, `custom.js`). To use your own background, replace `images/wall.webp`.
+- **Editing:** the files live in `CONFIG_DIR/homepage`; edit them there. `setup.sh` only copies the template on the first install, so to get a newer one, copy the files from `homepage/` over yourself.
 - **Before keys exist:** tiles whose key is not in `.env` yet show an error until `configure.py` fills it in. That covers Jellyfin until you add its key.
 - **Guard tiles:** the leak check, media check and request list come from the guards below, through a small `guard-status` container that only Homepage can reach.
 
@@ -316,4 +316,4 @@ This repository contains configuration for open-source software. [docs/indexers.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE), except the background photo `homepage/images/wall.webp`: [original by Tianxiang Ji](https://unsplash.com/photos/a-green-and-blue-aurora-bore-over-a-body-of-water-Nc2XBdlurY0), colours adjusted, under the [Unsplash License](https://unsplash.com/license).

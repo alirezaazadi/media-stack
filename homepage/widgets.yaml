@@ -6,11 +6,16 @@
     memory: true
     uptime: true
 - datetime:
-    text_size: xl
+    text_size: 4xl
+    locale: en-GB
     format:
-      weekday: short
-      day: numeric
-      month: short
       hour: 2-digit
       minute: 2-digit
       hour12: false
+- datetime:
+    text_size: xl
+    locale: en-GB
+    format:
+      weekday: long
+      day: numeric
+      month: long
